@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # 停止機器人與自動重啟。
 cd "$(dirname "$0")" || exit 1
 if [ -f data/runner.pid ]; then

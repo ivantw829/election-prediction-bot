@@ -1,12 +1,15 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # 常駐執行預測機器人：崩潰自動重啟；設定錯誤或重複啟動則停止。
+# 可用環境變數 PYTHON 指定直譯器，例如 PYTHON=.venv/bin/python ./run.sh
 cd "$(dirname "$0")" || exit 1
+PYTHON="${PYTHON:-python3}"
 mkdir -p logs data
 echo $$ > data/runner.pid
 trap 'rm -f data/runner.pid' EXIT
+trap 'exit 0' TERM INT
 while true; do
   start=$(date +%s)
-  python3 bot.py
+  "$PYTHON" bot.py
   code=$?
   echo "$(date '+%F %T') bot.py 結束，代碼 $code"
   case $code in

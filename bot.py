@@ -7,8 +7,8 @@
 """
 
 import asyncio
+import contextlib
 import csv
-import fcntl
 import io
 import logging
 import os
@@ -18,6 +18,12 @@ import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+try:  # Unix
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 import discord
 from discord import app_commands
@@ -57,9 +63,7 @@ def setup_logging():
     root.setLevel(logging.INFO)
     for h in list(root.handlers):
         root.removeHandler(h)
-    fh = RotatingFileHandler(
-        LOG_DIR / "bot.log", maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
-    )
+    fh = RotatingFileHandler(LOG_DIR / "bot.log", maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
     fh.setFormatter(fmt)
     root.addHandler(fh)
     if sys.stdout.isatty():
@@ -103,9 +107,14 @@ def load_env(path):
 def acquire_lock():
     """避免同時跑兩個機器人。成功回傳檔案物件，失敗回傳 None。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    f = open(DATA_DIR / "bot.lock", "a+")
+    # 鎖定期間檔案必須保持開啟，所以不用 with
+    f = open(DATA_DIR / "bot.lock", "a+")  # noqa: SIM115
     try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
         f.close()
         return None
@@ -148,13 +157,13 @@ async def safe_send(interaction, content=None, *, embed=None, file=None, view=No
     except discord.InteractionResponded:
         try:
             await interaction.followup.send(**kwargs)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning("followup 回覆失敗：%r", e)
     except discord.NotFound:
         log.warning("互動已過期或不存在，無法回覆（使用者 %s）", interaction.user)
     except discord.HTTPException as e:
         log.warning("回覆互動失敗：%s", e)
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("回覆互動時發生未預期錯誤")
 
 
@@ -209,9 +218,10 @@ def build_admin_report(race_key, rows):
         members = groups.get(num, [])
         header = f"**{num} 號 {cname}**（{party}）— {len(members)} 人"
         summary.append(header)
-        body = "\n".join(
-            f"• <@{uid}>（{discord.utils.escape_markdown(uname)}）" for uid, uname in members
-        ) or "（尚無人預測）"
+        body = (
+            "\n".join(f"• <@{uid}>（{discord.utils.escape_markdown(uname)}）" for uid, uname in members)
+            or "（尚無人預測）"
+        )
         sections.append(header + "\n" + body)
         text_sections.append(
             f"{num} 號 {cname}（{party}）— {len(members)} 人\n"
@@ -223,8 +233,7 @@ def build_admin_report(race_key, rows):
             summary.append(header)
             sections.append(header + "\n" + "\n".join(f"• <@{u}>" for u, _ in members))
             text_sections.append(
-                f"其他（號次 {cnum}）— {len(members)} 人\n"
-                + "\n".join(f"  - {n} (ID: {u})" for u, n in members)
+                f"其他（號次 {cnum}）— {len(members)} 人\n" + "\n".join(f"  - {n} (ID: {u})" for u, n in members)
             )
 
     embed = discord.Embed(title=f"📋 {name}長　預測名單", color=0x3498DB)
@@ -336,9 +345,7 @@ async def handle_vote(interaction, race_key, num):
         if bot.storage.is_closed():
             await safe_send(interaction, "🔒 預測已截止，無法再投票或改選。")
             return
-        prev, changed = bot.storage.vote(
-            race_key, interaction.user.id, display_name(interaction.user), num
-        )
+        prev, changed = bot.storage.vote(race_key, interaction.user.id, display_name(interaction.user), num)
     except sqlite3.Error:
         log.exception("寫入預測失敗（%s, %s）", race_key, interaction.user.id)
         await safe_send(interaction, "⚠️ 暫時無法記錄你的預測，請再按一次。")
@@ -352,8 +359,14 @@ async def handle_vote(interaction, race_key, num):
     else:
         old = next((c for c in cands if c[0] == prev), (prev, f"{prev}號", ""))
         msg = f"🔄 已改選！{race_name}長預測從 **{old[0]}號 {old[1]}** 改成 **{num}號 {cname}**。"
-    log.info("預測 %s | %s(%s) -> %s%s", race_name, display_name(interaction.user),
-             interaction.user.id, cname, "" if changed else "（未變更）")
+    log.info(
+        "預測 %s | %s(%s) -> %s%s",
+        race_name,
+        display_name(interaction.user),
+        interaction.user.id,
+        cname,
+        "" if changed else "（未變更）",
+    )
     await safe_send(interaction, msg)
     if changed and prev is None:
         bot.schedule_refresh(race_key)
@@ -508,9 +521,7 @@ def build_score_announcement(all_rows):
     embed = discord.Embed(
         title="🏁 2026 縣市長預測　成績查詢",
         description=(
-            "22 縣市開票結果已全部公布！\n"
-            "按下方按鈕查看**你自己**猜對了幾個縣市、排名第幾。\n"
-            "（結果只有你自己看得到）"
+            "22 縣市開票結果已全部公布！\n按下方按鈕查看**你自己**猜對了幾個縣市、排名第幾。\n（結果只有你自己看得到）"
         ),
         color=0xF1C40F,
     )
@@ -549,8 +560,7 @@ def build_personal_score(user_id, all_rows):
         title="📊 你的預測成績",
         description=(
             f"**猜對 {right} / {total} 個縣市**（命中率 {rate:.0f}%）\n"
-            f"在 {len(scores)} 位參與者中排名 **第 {rank} 名**（同分並列）\n\n"
-            + "\n".join(lines)
+            f"在 {len(scores)} 位參與者中排名 **第 {rank} 名**（同分並列）\n\n" + "\n".join(lines)
         ),
         color=0x2ECC71 if total and right / total >= 0.5 else 0xE67E22,
     )
@@ -587,7 +597,7 @@ PANEL_TIMEOUT = 840  # 互動 token 15 分鐘後失效，面板提早停用
 
 def _columns(lines, n=3):
     size = -(-len(lines) // n)
-    return [lines[i:i + size] for i in range(0, len(lines), size)]
+    return [lines[i : i + size] for i in range(0, len(lines), size)]
 
 
 def build_panel_embed(bot):
@@ -595,7 +605,8 @@ def build_panel_embed(bot):
     closed = st.is_closed()
     counts = st.counts_by_race()
     participants, total = st.vote_totals()
-    posted = sum(1 for key, _, _ in RACES if st.get_message(key))
+    messages = st.all_messages()
+    posted = sum(1 for key, _, _ in RACES if key in messages)
     lines = [
         "**模式**：" + ("🏁 結果模式（results.py 已填入當選人）" if WINNERS else "🗳️ 預測模式"),
         "**預測**：" + ("🔴 已截止" if closed else "🟢 開放預測中"),
@@ -603,7 +614,7 @@ def build_panel_embed(bot):
         f"**預測訊息**：{posted}/{len(RACES)} 則已發送",
     ]
     if WINNERS:
-        lines.append("**成績按鈕訊息**：" + ("✅ 已發送" if st.get_message(SCORE_KEY) else "⚠️ 尚未發送"))
+        lines.append("**成績按鈕訊息**：" + ("✅ 已發送" if SCORE_KEY in messages else "⚠️ 尚未發送"))
     lines.append(f"**參與人數**：👥 {participants} 人　｜　**預測總數**：🗳️ {total} 筆")
     started = getattr(bot, "started_at", None)
     if started:
@@ -669,7 +680,9 @@ def build_member_report(member, rows):
         else:
             lines.append("🗳️ " + text)
     counted = sum(1 for key, _, _ in RACES if key in mine)
-    head = f"<@{member.id}>（{discord.utils.escape_markdown(display_name(member))}）預測了 {counted}/{len(RACES)} 個縣市"
+    head = (
+        f"<@{member.id}>（{discord.utils.escape_markdown(display_name(member))}）預測了 {counted}/{len(RACES)} 個縣市"
+    )
     if WINNERS and counted:
         head += f"，猜對 {right} 個"
     embed = discord.Embed(title="🔎 成員預測紀錄", description=head + "\n\n" + "\n".join(lines), color=0x3498DB)
@@ -779,14 +792,22 @@ class AdminPanel(AdminOnlyView):
         results = bool(WINNERS)
         B = discord.ButtonStyle
         if closed:
-            self.add_item(PanelButton(self.on_toggle, label="開放預測", emoji="🟢", style=B.success, row=0, disabled=results))
+            self.add_item(
+                PanelButton(self.on_toggle, label="開放預測", emoji="🟢", style=B.success, row=0, disabled=results)
+            )
         else:
             self.add_item(PanelButton(self.on_toggle, label="截止預測", emoji="🔒", style=B.danger, row=0))
-        self.add_item(PanelButton(self.on_repost, label="補發預測訊息", emoji="📨", style=B.secondary, row=0, disabled=results))
+        self.add_item(
+            PanelButton(self.on_repost, label="補發預測訊息", emoji="📨", style=B.secondary, row=0, disabled=results)
+        )
         self.add_item(PanelButton(self.on_refresh, label="重新整理", emoji="🔄", style=B.secondary, row=0))
         self.add_item(PanelButton(self.on_export, label="匯出 CSV", emoji="📊", style=B.primary, row=1))
-        self.add_item(PanelButton(self.on_leaderboard, label="排行榜", emoji="🏆", style=B.primary, row=1, disabled=not results))
-        self.add_item(PanelButton(self.on_score, label="發送成績按鈕", emoji="📣", style=B.primary, row=1, disabled=not results))
+        self.add_item(
+            PanelButton(self.on_leaderboard, label="排行榜", emoji="🏆", style=B.primary, row=1, disabled=not results)
+        )
+        self.add_item(
+            PanelButton(self.on_score, label="發送成績按鈕", emoji="📣", style=B.primary, row=1, disabled=not results)
+        )
         select = discord.ui.Select(
             placeholder="📋 查看某個縣市的預測名單…",
             options=[discord.SelectOption(label=f"{name}長", value=key) for key, name, _ in RACES],
@@ -799,6 +820,7 @@ class AdminPanel(AdminOnlyView):
     def _make_select_callback(self, select):
         async def callback(interaction):
             await handle_admin(interaction, select.values[0])
+
         return callback
 
     async def _redraw(self, interaction):
@@ -896,10 +918,15 @@ class MemberView(AdminOnlyView):
         super().__init__(timeout=PANEL_TIMEOUT)
         self.bot = bot
         self.member = member
-        self.add_item(PanelButton(
-            self.on_clear, label="清除此成員的所有預測", emoji="🗑️",
-            style=discord.ButtonStyle.danger, disabled=not has_votes,
-        ))
+        self.add_item(
+            PanelButton(
+                self.on_clear,
+                label="清除此成員的所有預測",
+                emoji="🗑️",
+                style=discord.ButtonStyle.danger,
+                disabled=not has_votes,
+            )
+        )
 
     async def on_clear(self, interaction):
         member = self.member
@@ -1033,7 +1060,7 @@ class ElectionBot(discord.Client):
                 raise
             except ChannelError as e:
                 log.error("%s；%d 秒後重試", e, RETRY_DELAY)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("啟動流程失敗，%d 秒後重試", RETRY_DELAY)
             await asyncio.sleep(RETRY_DELAY)
 
@@ -1077,7 +1104,7 @@ class ElectionBot(discord.Client):
             log.error("發送成績按鈕訊息失敗：%s", e)
         except sqlite3.Error:
             log.exception("發送成績按鈕訊息時資料庫錯誤")
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("發送成績按鈕訊息時未預期錯誤")
         return False
 
@@ -1111,9 +1138,7 @@ class ElectionBot(discord.Client):
             log.info("已同步 %d 個斜線指令到伺服器 %s", len(synced), guild.name)
         except discord.Forbidden:
             self._synced = True  # 權限問題重試也沒用
-            log.warning(
-                "無法同步斜線指令（邀請機器人時可能沒勾 applications.commands）。按鈕功能不受影響。"
-            )
+            log.warning("無法同步斜線指令（邀請機器人時可能沒勾 applications.commands）。按鈕功能不受影響。")
         except discord.HTTPException as e:
             log.warning("同步斜線指令失敗：%s（下次重試）", e)
 
@@ -1123,16 +1148,12 @@ class ElectionBot(discord.Client):
             try:
                 channel = await self.fetch_channel(self.channel_id)
             except discord.NotFound:
-                raise ChannelError(
-                    f"找不到頻道 {self.channel_id}，請確認頻道 ID 正確且機器人已加入該伺服器"
-                ) from None
+                raise ChannelError(f"找不到頻道 {self.channel_id}，請確認頻道 ID 正確且機器人已加入該伺服器") from None
             except discord.Forbidden:
                 raise ChannelError(f"機器人沒有權限查看頻道 {self.channel_id}") from None
             except discord.HTTPException as e:
                 raise ChannelError(f"取得頻道失敗：{e}") from None
-        if not isinstance(channel, discord.abc.Messageable) or isinstance(
-            channel, discord.abc.PrivateChannel
-        ):
+        if not isinstance(channel, discord.abc.Messageable) or isinstance(channel, discord.abc.PrivateChannel):
             raise ChannelError(f"頻道 {self.channel_id} 類型為 {type(channel).__name__}，無法發送訊息")
         guild = getattr(channel, "guild", None)
         me = guild.me if guild else None
@@ -1179,7 +1200,7 @@ class ElectionBot(discord.Client):
                 except sqlite3.Error:
                     log.exception("%s：資料庫錯誤", name)
                     failed.append(name)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.exception("%s：未預期錯誤", name)
                     failed.append(name)
             return ok, failed
@@ -1220,7 +1241,7 @@ class ElectionBot(discord.Client):
             await self.refresh_one(key, with_view=False)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("延遲更新 %s 失敗", key)
 
     async def refresh_one(self, key, with_view):
@@ -1247,7 +1268,7 @@ class ElectionBot(discord.Client):
             log.warning("%s：更新訊息失敗（%s）", name, e)
         except sqlite3.Error:
             log.exception("%s：更新時資料庫錯誤", name)
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("%s：更新時未預期錯誤", name)
         return False
 
@@ -1276,20 +1297,18 @@ async def run_bot(storage, token, channel_id):
     loop.set_exception_handler(loop_exception_handler)
 
     bot = ElectionBot(storage, channel_id)
-    stop = {"requested": False}
+    stop = {"requested": False, "task": None}
 
     def request_stop(signame):
         if stop["requested"]:
             return
         stop["requested"] = True
         log.info("收到 %s，正在關閉機器人…", signame)
-        loop.create_task(bot.close())
+        stop["task"] = loop.create_task(bot.close())
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
+        with contextlib.suppress(NotImplementedError, RuntimeError):  # Windows 不支援
             loop.add_signal_handler(sig, request_stop, sig.name)
-        except (NotImplementedError, RuntimeError):
-            pass
 
     try:
         async with bot:
@@ -1305,7 +1324,7 @@ async def run_bot(storage, token, channel_id):
             return EXIT_OK
         log.error("機器人被意外取消")
         return EXIT_ERROR
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("機器人執行失敗")
         return EXIT_ERROR
     if stop["requested"]:
@@ -1352,7 +1371,7 @@ def main():
         return asyncio.run(run_bot(storage, token, channel_id))
     except KeyboardInterrupt:
         return EXIT_OK
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("主程式發生未預期錯誤")
         return EXIT_ERROR
     finally:

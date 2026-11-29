@@ -1,0 +1,7 @@
+.env
+.git
+data/
+logs/
+__pycache__/
+*.csv
+*.db*

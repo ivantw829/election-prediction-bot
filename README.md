@@ -1,5 +1,7 @@
 # 縣市長選舉結果預測機器人
 
+[![test](https://github.com/ivantw829/election-prediction-bot/actions/workflows/test.yml/badge.svg)](https://github.com/ivantw829/election-prediction-bot/actions/workflows/test.yml)
+
 這是一個 Discord 機器人，讓伺服器成員在開票前用按鈕預測各縣市長的當選人，開票後由每個人自己按按鈕查看猜對幾個縣市與排名。內建資料是 2026 年九合一選舉 22 個縣市的候選人與當選結果，改成其他選舉只需要編輯兩個 Python 檔案。
 
 ## 功能
@@ -62,7 +64,7 @@ CHANNEL_ID=頻道 ID
 python3 bot.py
 ```
 
-在 macOS 上可以用附帶的腳本在背景常駐執行，異常結束時會自動重啟，並用 `caffeinate` 防止電腦閒置睡眠：
+在 macOS 或 Linux 上可以用附帶的腳本在背景常駐執行，異常結束時會自動重啟，macOS 上還會用 `caffeinate` 防止電腦閒置睡眠。需要指定虛擬環境的 Python 時，可以設定 `PYTHON=.venv/bin/python`：
 
 ```bash
 ./start.sh
@@ -70,6 +72,18 @@ python3 bot.py
 
 ```bash
 ./stop.sh
+```
+
+Windows 上請直接執行 `python bot.py`，背景常駐可以改用工作排程器或 NSSM 這類服務管理工具。
+
+也可以用 Docker 執行，`data/` 與 `logs/` 掛載到主機上，重建容器時投票紀錄不會遺失：
+
+```bash
+docker build -t election-prediction-bot .
+```
+
+```bash
+docker run -d --name election-bot --restart on-failure --env-file .env -v "$PWD/data:/app/data" -v "$PWD/logs:/app/logs" election-prediction-bot
 ```
 
 執行紀錄寫在 `logs/bot.log`。結束代碼的意義如下，`run.sh` 遇到 2 到 5 時不會重啟：
@@ -128,6 +142,12 @@ python3 bot.py
 
 ```bash
 python3 test_bot.py
+```
+
+程式碼風格用 [Ruff](https://docs.astral.sh/ruff/) 檢查，設定寫在 `pyproject.toml`。每次推送到 GitHub 時，GitHub Actions 會在 Python 3.10 到 3.13 與 Windows 上跑測試並執行 Ruff：
+
+```bash
+ruff check .
 ```
 
 ## 資料與隱私
