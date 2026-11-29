@@ -61,6 +61,10 @@ class FakeResponse:
     async def defer(self, **kw):
         self._done = True
 
+    async def edit_message(self, **kw):
+        self._done = True
+        self.parent.edits.append(kw)
+
 
 class FakeFollowup:
     def __init__(self, parent):
@@ -75,9 +79,13 @@ class FakeInteraction:
         self.client = client
         self.user = user
         self.sent = []
+        self.edits = []
         self.response = FakeResponse(self, fail)
         self.followup = FakeFollowup(self)
         self.command = None
+
+    async def edit_original_response(self, **kw):
+        self.edits.append(kw)
 
     @property
     def last(self):
@@ -201,7 +209,7 @@ async def main():
     for cmd in B.COMMANDS:
         client.tree.add_command(cmd, override=True)
     payload = [c.to_dict(client.tree) for c in client.tree.get_commands()]
-    check(len(payload) == 4, "4 個斜線指令可序列化")
+    check(len(payload) == 6, "6 個斜線指令可序列化")
 
     print("[8] 重啟後資料保留")
     st.set_message("taipei", 123, 456)
@@ -289,6 +297,88 @@ async def main():
     client.storage = st4
     e = B.build_score_announcement(allrows)
     check("2 人" in e.fields[0].value, "公告顯示參與人數")
+
+    print("[12] 管理員控制台")
+    st5 = Storage(tmp / "p.db")
+    for uid in range(1, 6):
+        st5.vote("taipei", uid, f"u{uid}", 5)
+        st5.vote("newtaipei", uid, f"u{uid}", 1 if uid % 2 else 3)
+    client.storage = st5
+    check(st5.counts_by_race() == {"taipei": 5, "newtaipei": 5}, "各縣市人數統計")
+    check(st5.vote_totals() == (5, 10), "參與人數與總筆數")
+    check(st5.votes_by_user(1) == [(r, c, t) for r, c, t in st5.votes_by_user(1)] and len(st5.votes_by_user(1)) == 2, "可查詢單一成員")
+    e = B.build_panel_embed(client)
+    check("結果模式" in e.description and "👥 5 人" in e.description and "🗳️ 10 筆" in e.description, "控制台顯示模式與統計")
+    check(len(e.fields) == 3 and "台北市　5 人" in e.fields[0].value, "控制台顯示各縣市人數")
+    check(len(e) < 6000, "控制台 embed 長度合法")
+    saved_winners = dict(B.WINNERS)
+    B.WINNERS.clear()
+    e = B.build_panel_embed(client)
+    check("預測模式" in e.description and "成績按鈕" not in e.description, "預測模式的控制台")
+    v = B.AdminPanel(client)
+    labels = {i.label: i for i in v.children if isinstance(i, discord.ui.Button)}
+    check(not labels["補發預測訊息"].disabled and labels["排行榜"].disabled, "預測模式可補發、排行榜停用")
+    B.WINNERS.update(saved_winners)
+    v = B.AdminPanel(client)
+    labels = {i.label: i for i in v.children if isinstance(i, discord.ui.Button)}
+    check(labels["補發預測訊息"].disabled and not labels["排行榜"].disabled, "結果模式停用補發、可看排行榜")
+    check(len(v.children) == 8 and any(isinstance(i, discord.ui.Select) for i in v.children), "8 個元件含縣市選單")
+    check(len([i for i in v.children if isinstance(i, discord.ui.Select)][0].options) == 22, "選單列出 22 縣市")
+    it = FakeInteraction(client, bob)
+    check(await v.interaction_check(it) is False and "只有具管理權限" in it.last.get("content", ""), "非管理員不能操作控制台")
+    it = FakeInteraction(client, admin)
+    check(await v.interaction_check(it) is True, "管理員可以操作控制台")
+
+    it = FakeInteraction(client, admin)
+    await v.on_toggle(it)
+    check(st5.is_closed() and "已截止" in it.last.get("content", ""), "控制台截止預測")
+    check(it.edits and isinstance(it.edits[-1].get("view"), B.AdminPanel), "截止後面板重畫")
+    v2 = it.edits[-1]["view"]
+    toggle = [i for i in v2.children if isinstance(i, discord.ui.Button)][0]
+    check(toggle.label == "開放預測" and toggle.disabled, "結果模式下不能重新開放")
+    it = FakeInteraction(client, admin)
+    await B._set_closed(it, False)
+    check("無法重新開放" in it.last.get("content", "") and st5.is_closed(), "/開放預測 在結果模式被擋下")
+
+    it = FakeInteraction(client, admin)
+    await v.on_leaderboard(it)
+    lb = it.last.get("embed")
+    check(lb is not None and "第 1 名" in lb.description and it.last.get("ephemeral"), "排行榜只有自己看得到")
+    check("新北市　2/5（40%）" in "".join(f.value for f in lb.fields), "各縣市猜對率")
+    big = [("taipei", 10**18 + i, "名" * 100, 5, i) for i in range(300)]
+    check(len(B.build_leaderboard(big)) < 6000, "大量參與者時排行榜長度合法")
+    it = FakeInteraction(client, admin)
+    await v.on_export(it)
+    check(it.last.get("file") is not None and "10 筆" in it.last.get("content", ""), "控制台匯出 CSV")
+
+    member = FakeMember(1, "u1")
+    e = B.build_member_report(member, st5.votes_by_user(1))
+    check("預測了 2/22" in e.description and "✅ 台北市：5號 蔣萬安" in e.description and "➖ 桃園市" in e.description, "成員預測紀錄")
+    e = B.build_member_report(FakeMember(99, "x"), [])
+    check("預測了 0/22" in e.description, "沒預測的成員")
+
+    refreshed.clear()
+    it = FakeInteraction(client, admin)
+    await v.on_clear(it)
+    cv = it.last.get("view")
+    check(isinstance(cv, B.ConfirmView) and "10 筆" in it.last.get("content", ""), "清除全部前要求確認")
+    it = FakeInteraction(client, admin)
+    await cv._cancel(it)
+    check(st5.vote_totals() == (5, 10) and "已取消" in it.edits[-1].get("content", ""), "取消不會清除")
+    msg = await B.do_clear_member(client, 1, "u1", "Admin")
+    check("2 筆" in msg and st5.vote_totals() == (4, 8) and sorted(refreshed) == ["newtaipei", "taipei"], "清除單一成員並更新人數")
+    mv = B.MemberView(client, member, False)
+    check(mv.children[0].disabled, "沒有預測時清除按鈕停用")
+    it = FakeInteraction(client, admin)
+    await v.on_clear(it)
+    cv = it.last.get("view")
+    it = FakeInteraction(client, admin)
+    await cv._confirm(it)
+    check(st5.vote_totals() == (0, 0) and "已清除 8 筆" in it.edits[-1].get("content", ""), "確認後清除全部")
+    it = FakeInteraction(client, admin)
+    await cv._confirm(it)
+    check(not it.edits, "重複按確認不會再執行")
+    st5.close()
 
     print()
     if FAILS:

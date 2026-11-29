@@ -1,7 +1,7 @@
 """2026 九合一縣市長最終結果預測投票機器人。
 
 啟動後在指定頻道分別發送 22 則縣市長預測訊息，每則附候選人按鈕，
-以及一個只有管理員能用的「查看預測名單」按鈕。
+以及一個只有管理員能用的「查看預測名單」按鈕。管理員可用 /控制台 管理所有功能。
 在 results.py 填入當選人並重啟後，會截止所有預測，並發送一則
 「查看自己的成績」按鈕訊息（不會逐縣市公布、不會提及任何人）。
 """
@@ -129,9 +129,11 @@ def is_admin(interaction):
     return bool(perms.administrator or perms.manage_guild)
 
 
-async def safe_send(interaction, content=None, *, embed=None, file=None, ephemeral=True):
+async def safe_send(interaction, content=None, *, embed=None, file=None, view=None, ephemeral=True):
     """回覆互動，處理所有可能的失敗情況，絕不拋例外。"""
     kwargs = {"ephemeral": ephemeral, "allowed_mentions": NO_MENTIONS}
+    if view is not None:
+        kwargs["view"] = view
     if content is not None:
         kwargs["content"] = content
     if embed is not None:
@@ -386,25 +388,54 @@ class SafeTree(app_commands.CommandTree):
         await safe_send(interaction, "⚠️ 指令執行失敗，請稍後再試。")
 
 
+async def do_set_closed(bot, closed, actor):
+    """截止或開放預測並更新所有訊息，回傳要回覆給管理員的文字。"""
+    if not closed and WINNERS:
+        return "🏁 已進入結果模式（results.py 已填入當選人），無法重新開放預測。"
+    try:
+        bot.storage.set_closed(closed)
+    except sqlite3.Error:
+        log.exception("更新截止狀態失敗")
+        return "⚠️ 無法更新狀態，請再試一次。"
+    log.info("%s 將預測設為%s", actor, "截止" if closed else "開放")
+    ok, failed = await bot.refresh_all(with_view=True)
+    state = "🔒 已截止所有預測" if closed else "🟢 已重新開放所有預測"
+    msg = f"{state}，已更新 {ok}/{len(RACES)} 則訊息。"
+    if failed:
+        msg += "\n更新失敗：" + "、".join(failed) + "（可用「補發預測訊息」補發）"
+    return msg
+
+
+async def do_repost(bot):
+    """補發被刪除的預測訊息，回傳要回覆給管理員的文字。"""
+    if WINNERS:
+        return "🏁 開票結果已公布，預測已結束，不再發送預測訊息。"
+    try:
+        channel = await bot.resolve_channel()
+    except ChannelError as e:
+        return f"⚠️ {e}"
+    ok, failed = await bot.ensure_messages(channel)
+    msg = f"✅ {ok}/{len(RACES)} 則訊息已就緒。"
+    if failed:
+        msg += "\n失敗：" + "、".join(failed) + "（詳見 logs/bot.log）"
+    return msg
+
+
+def make_export(storage):
+    """回傳 (筆數, discord.File)。"""
+    rows = storage.all_votes()
+    data = build_csv(rows)
+    file = discord.File(io.BytesIO(data), filename=f"predictions_{datetime.now():%Y%m%d_%H%M%S}.csv")
+    return len(rows), file
+
+
 async def _set_closed(interaction, closed):
     if not is_admin(interaction):
         await safe_send(interaction, "⛔ 只有具管理權限的成員可以使用這個指令。")
         return
     if not await safe_defer(interaction):
         return
-    bot = interaction.client
-    try:
-        bot.storage.set_closed(closed)
-    except sqlite3.Error:
-        log.exception("更新截止狀態失敗")
-        await safe_send(interaction, "⚠️ 無法更新狀態，請再試一次。")
-        return
-    log.info("%s 將預測設為%s", display_name(interaction.user), "截止" if closed else "開放")
-    ok, failed = await bot.refresh_all(with_view=True)
-    state = "🔒 已截止所有預測" if closed else "🟢 已重新開放所有預測"
-    msg = f"{state}，已更新 {ok}/{len(RACES)} 則訊息。"
-    if failed:
-        msg += "\n更新失敗：" + "、".join(failed) + "（可用 /重新發送 補發）"
+    msg = await do_set_closed(interaction.client, closed, display_name(interaction.user))
     await safe_send(interaction, msg)
 
 
@@ -430,21 +461,11 @@ async def cmd_repost(interaction: discord.Interaction):
         await safe_send(interaction, "⛔ 只有具管理權限的成員可以使用這個指令。")
         return
     if WINNERS:
-        await safe_send(interaction, "🏁 開票結果已公布，預測已結束，不再發送預測訊息。")
+        await safe_send(interaction, await do_repost(interaction.client))
         return
     if not await safe_defer(interaction):
         return
-    bot = interaction.client
-    try:
-        channel = await bot.resolve_channel()
-    except ChannelError as e:
-        await safe_send(interaction, f"⚠️ {e}")
-        return
-    ok, failed = await bot.ensure_messages(channel)
-    msg = f"✅ {ok}/{len(RACES)} 則訊息已就緒。"
-    if failed:
-        msg += "\n失敗：" + "、".join(failed) + "（詳見 logs/bot.log）"
-    await safe_send(interaction, msg)
+    await safe_send(interaction, await do_repost(interaction.client))
 
 
 @app_commands.command(name="匯出預測", description="匯出所有人的預測為 CSV 檔（管理員）")
@@ -457,17 +478,12 @@ async def cmd_export(interaction: discord.Interaction):
     if not await safe_defer(interaction):
         return
     try:
-        rows = interaction.client.storage.all_votes()
+        count, file = make_export(interaction.client.storage)
     except sqlite3.Error:
         log.exception("匯出失敗")
         await safe_send(interaction, "⚠️ 暫時無法讀取資料，請稍後再試。")
         return
-    data = build_csv(rows)
-    file = discord.File(io.BytesIO(data), filename=f"predictions_{datetime.now():%Y%m%d_%H%M%S}.csv")
-    await safe_send(interaction, f"📊 共 {len(rows)} 筆預測。", file=file)
-
-
-COMMANDS = [cmd_close, cmd_open, cmd_repost, cmd_export]
+    await safe_send(interaction, f"📊 共 {count} 筆預測。", file=file)
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +580,386 @@ class ScoreView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
+# 管理員控制台
+# ---------------------------------------------------------------------------
+PANEL_TIMEOUT = 840  # 互動 token 15 分鐘後失效，面板提早停用
+
+
+def _columns(lines, n=3):
+    size = -(-len(lines) // n)
+    return [lines[i:i + size] for i in range(0, len(lines), size)]
+
+
+def build_panel_embed(bot):
+    st = bot.storage
+    closed = st.is_closed()
+    counts = st.counts_by_race()
+    participants, total = st.vote_totals()
+    posted = sum(1 for key, _, _ in RACES if st.get_message(key))
+    lines = [
+        "**模式**：" + ("🏁 結果模式（results.py 已填入當選人）" if WINNERS else "🗳️ 預測模式"),
+        "**預測**：" + ("🔴 已截止" if closed else "🟢 開放預測中"),
+        f"**頻道**：<#{bot.channel_id}>",
+        f"**預測訊息**：{posted}/{len(RACES)} 則已發送",
+    ]
+    if WINNERS:
+        lines.append("**成績按鈕訊息**：" + ("✅ 已發送" if st.get_message(SCORE_KEY) else "⚠️ 尚未發送"))
+    lines.append(f"**參與人數**：👥 {participants} 人　｜　**預測總數**：🗳️ {total} 筆")
+    started = getattr(bot, "started_at", None)
+    if started:
+        mins = int((datetime.now() - started).total_seconds() // 60)
+        lines.append(f"**已運作**：{mins // 1440} 天 {mins // 60 % 24} 小時 {mins % 60} 分")
+    embed = discord.Embed(title="🛠️ 管理員控制台", description="\n".join(lines), color=0x9B59B6)
+    rows = [f"{name}　{counts.get(key, 0)} 人" for key, name, _ in RACES]
+    for i, col in enumerate(_columns(rows)):
+        embed.add_field(name="各縣市人數" if i == 0 else "​", value="\n".join(col), inline=True)
+    embed.set_footer(text="候選人與當選人請編輯 candidates.py／results.py 後重啟機器人｜面板約 14 分鐘後失效")
+    return embed
+
+
+def build_leaderboard(all_rows, limit=15):
+    scores = compute_scores(all_rows)
+    embed = discord.Embed(title="🏆 預測排行榜", color=0xF1C40F)
+    embed.set_footer(text="只有你看得到這則訊息")
+    if not scores:
+        embed.description = "目前沒有任何可計分的預測。"
+        return embed
+    names = {uid: uname for _r, uid, uname, _c, _t in all_rows}
+    ordered = sorted(scores.items(), key=lambda kv: (-kv[1][0], kv[1][1], kv[0]))
+    lines = []
+    for uid, (right, total) in ordered[:limit]:
+        rank = 1 + sum(1 for r, _t in scores.values() if r > right)
+        lines.append(
+            f"**第 {rank} 名**　<@{uid}>（{discord.utils.escape_markdown(names.get(uid, '?'))}）　猜對 {right}/{total}"
+        )
+    avg = sum(r for r, _t in scores.values()) / len(scores)
+    embed.description = (
+        f"共 {len(scores)} 人參與，平均猜對 {avg:.1f} 個縣市。顯示前 {min(limit, len(scores))} 名（同分並列）。\n\n"
+        + "\n".join(lines)
+    )[:EMBED_DESC_LIMIT]
+    per = {}
+    for race, _u, _n, cnum, _t in all_rows:
+        if race in WINNERS:
+            r, t = per.get(race, (0, 0))
+            per[race] = (r + (1 if cnum == WINNERS[race][0] else 0), t + 1)
+    acc = []
+    for key, name, _ in RACES:
+        r, t = per.get(key, (0, 0))
+        acc.append(f"{name}　{r}/{t}（{r / t * 100:.0f}%）" if t else f"{name}　無人預測")
+    for i, col in enumerate(_columns(acc, 2)):
+        embed.add_field(name="各縣市猜對率" if i == 0 else "​", value="\n".join(col), inline=True)
+    return embed
+
+
+def build_member_report(member, rows):
+    """rows: [(race, candidate, updated_at)]。"""
+    mine = {race: cnum for race, cnum, _t in rows}
+    lines = []
+    right = 0
+    for key, name, cands in RACES:
+        if key not in mine:
+            lines.append(f"➖ {name}：未預測")
+            continue
+        guess = next((c for c in cands if c[0] == mine[key]), (mine[key], "?", ""))
+        text = f"{name}：{guess[0]}號 {guess[1]}"
+        if key in WINNERS:
+            ok = mine[key] == WINNERS[key][0]
+            right += ok
+            lines.append(("✅ " if ok else "❌ ") + text)
+        else:
+            lines.append("🗳️ " + text)
+    counted = sum(1 for key, _, _ in RACES if key in mine)
+    head = f"<@{member.id}>（{discord.utils.escape_markdown(display_name(member))}）預測了 {counted}/{len(RACES)} 個縣市"
+    if WINNERS and counted:
+        head += f"，猜對 {right} 個"
+    embed = discord.Embed(title="🔎 成員預測紀錄", description=head + "\n\n" + "\n".join(lines), color=0x3498DB)
+    embed.set_footer(text="只有你看得到這則訊息")
+    return embed
+
+
+async def do_clear_all(bot, actor):
+    try:
+        n = bot.storage.clear_votes()
+    except sqlite3.Error:
+        log.exception("清除所有預測失敗")
+        return "⚠️ 清除失敗，請稍後再試。"
+    log.warning("%s 清除了所有預測（%d 筆）", actor, n)
+    ok, _failed = await bot.refresh_all(with_view=False)
+    return f"🗑️ 已清除 {n} 筆預測，預測訊息人數已更新 {ok}/{len(RACES)} 則。"
+
+
+async def do_clear_member(bot, user_id, name, actor):
+    try:
+        races = bot.storage.delete_user_votes(user_id)
+    except sqlite3.Error:
+        log.exception("清除成員預測失敗（%s）", user_id)
+        return "⚠️ 清除失敗，請稍後再試。"
+    log.warning("%s 清除了 %s(%s) 的 %d 筆預測", actor, name, user_id, len(races))
+    for key in races:
+        if key in RACE_BY_KEY:
+            bot.schedule_refresh(key)
+    return f"🗑️ 已清除 {discord.utils.escape_markdown(name)} 的 {len(races)} 筆預測。"
+
+
+async def _defer_update(interaction):
+    """按鈕互動先 defer（之後再編輯原本的面板）。"""
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        return True
+    except discord.InteractionResponded:
+        return True
+    except discord.HTTPException as e:
+        log.warning("defer 失敗：%s", e)
+        return False
+
+
+class PanelButton(discord.ui.Button):
+    def __init__(self, handler, **kwargs):
+        super().__init__(**kwargs)
+        self.handler = handler
+
+    async def callback(self, interaction):
+        await self.handler(interaction)
+
+
+class AdminOnlyView(discord.ui.View):
+    async def interaction_check(self, interaction):
+        if is_admin(interaction):
+            return True
+        await safe_send(interaction, "⛔ 只有具管理權限的成員可以使用控制台。")
+        return False
+
+    async def on_error(self, interaction, error, item):
+        log.error("控制台元件 %s 處理失敗", getattr(item, "custom_id", item), exc_info=error)
+        await safe_send(interaction, "⚠️ 發生錯誤，請稍後再試一次。")
+
+
+class ConfirmView(AdminOnlyView):
+    """危險操作的二次確認。action(interaction) 回傳結果文字。"""
+
+    def __init__(self, action, confirm_label):
+        super().__init__(timeout=60)
+        self.action = action
+        self.done = False
+        self.add_item(PanelButton(self._confirm, label=confirm_label, emoji="⚠️", style=discord.ButtonStyle.danger))
+        self.add_item(PanelButton(self._cancel, label="取消", style=discord.ButtonStyle.secondary))
+
+    async def _confirm(self, interaction):
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        try:
+            await interaction.response.edit_message(content="⏳ 處理中…", view=None)
+        except discord.HTTPException as e:
+            log.warning("確認訊息更新失敗：%s", e)
+        msg = await self.action(interaction)
+        try:
+            await interaction.edit_original_response(content=msg)
+        except discord.HTTPException as e:
+            log.warning("確認結果更新失敗：%s", e)
+            await safe_send(interaction, msg)
+
+    async def _cancel(self, interaction):
+        self.done = True
+        self.stop()
+        try:
+            await interaction.response.edit_message(content="已取消。", view=None)
+        except discord.HTTPException:
+            pass
+
+
+class AdminPanel(AdminOnlyView):
+    def __init__(self, bot):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        self.bot = bot
+        self.origin = None  # 最近一次可以編輯這個面板的互動
+        closed = bot.storage.is_closed()
+        results = bool(WINNERS)
+        B = discord.ButtonStyle
+        if closed:
+            self.add_item(PanelButton(self.on_toggle, label="開放預測", emoji="🟢", style=B.success, row=0, disabled=results))
+        else:
+            self.add_item(PanelButton(self.on_toggle, label="截止預測", emoji="🔒", style=B.danger, row=0))
+        self.add_item(PanelButton(self.on_repost, label="補發預測訊息", emoji="📨", style=B.secondary, row=0, disabled=results))
+        self.add_item(PanelButton(self.on_refresh, label="重新整理", emoji="🔄", style=B.secondary, row=0))
+        self.add_item(PanelButton(self.on_export, label="匯出 CSV", emoji="📊", style=B.primary, row=1))
+        self.add_item(PanelButton(self.on_leaderboard, label="排行榜", emoji="🏆", style=B.primary, row=1, disabled=not results))
+        self.add_item(PanelButton(self.on_score, label="發送成績按鈕", emoji="📣", style=B.primary, row=1, disabled=not results))
+        select = discord.ui.Select(
+            placeholder="📋 查看某個縣市的預測名單…",
+            options=[discord.SelectOption(label=f"{name}長", value=key) for key, name, _ in RACES],
+            row=2,
+        )
+        select.callback = self._make_select_callback(select)
+        self.add_item(select)
+        self.add_item(PanelButton(self.on_clear, label="清除所有預測", emoji="🗑️", style=B.danger, row=3))
+
+    def _make_select_callback(self, select):
+        async def callback(interaction):
+            await handle_admin(interaction, select.values[0])
+        return callback
+
+    async def _redraw(self, interaction):
+        """在已 defer 的按鈕互動上，以最新狀態重畫面板。"""
+        try:
+            embed = build_panel_embed(self.bot)
+            view = AdminPanel(self.bot)
+        except sqlite3.Error:
+            log.exception("重畫控制台失敗")
+            return
+        view.origin = interaction
+        self.stop()
+        try:
+            await interaction.edit_original_response(embed=embed, view=view)
+        except discord.HTTPException as e:
+            log.warning("更新控制台失敗：%s", e)
+
+    async def on_timeout(self):
+        if self.origin is None:
+            return
+        try:
+            await self.origin.edit_original_response(content="⌛ 控制台已逾時，請重新輸入 /控制台。", view=None)
+        except discord.HTTPException:
+            pass
+
+    async def on_toggle(self, interaction):
+        if not await _defer_update(interaction):
+            return
+        closed = not self.bot.storage.is_closed()
+        msg = await do_set_closed(self.bot, closed, display_name(interaction.user))
+        await self._redraw(interaction)
+        await safe_send(interaction, msg)
+
+    async def on_repost(self, interaction):
+        if not await _defer_update(interaction):
+            return
+        msg = await do_repost(self.bot)
+        await self._redraw(interaction)
+        await safe_send(interaction, msg)
+
+    async def on_refresh(self, interaction):
+        if await _defer_update(interaction):
+            await self._redraw(interaction)
+
+    async def on_export(self, interaction):
+        if not await safe_defer(interaction):
+            return
+        try:
+            count, file = make_export(self.bot.storage)
+        except sqlite3.Error:
+            log.exception("匯出失敗")
+            await safe_send(interaction, "⚠️ 暫時無法讀取資料，請稍後再試。")
+            return
+        await safe_send(interaction, f"📊 共 {count} 筆預測。", file=file)
+
+    async def on_leaderboard(self, interaction):
+        try:
+            rows = self.bot.storage.all_votes()
+        except sqlite3.Error:
+            log.exception("讀取排行榜失敗")
+            await safe_send(interaction, "⚠️ 暫時無法讀取資料，請稍後再試。")
+            return
+        await safe_send(interaction, embed=build_leaderboard(rows))
+
+    async def on_score(self, interaction):
+        if not await _defer_update(interaction):
+            return
+        try:
+            channel = await self.bot.resolve_channel()
+            msg = await self.bot.post_score_message(channel)
+        except ChannelError as e:
+            msg = f"⚠️ {e}"
+        await self._redraw(interaction)
+        await safe_send(interaction, msg)
+
+    async def on_clear(self, interaction):
+        try:
+            _p, total = self.bot.storage.vote_totals()
+        except sqlite3.Error:
+            total = "?"
+        actor = display_name(interaction.user)
+
+        async def action(_interaction):
+            return await do_clear_all(self.bot, actor)
+
+        await safe_send(
+            interaction,
+            f"⚠️ 確定要清除**所有人**的 {total} 筆預測嗎？此動作無法復原，建議先匯出 CSV。",
+            view=ConfirmView(action, "確定清除全部"),
+        )
+
+
+class MemberView(AdminOnlyView):
+    def __init__(self, bot, member, has_votes):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        self.bot = bot
+        self.member = member
+        self.add_item(PanelButton(
+            self.on_clear, label="清除此成員的所有預測", emoji="🗑️",
+            style=discord.ButtonStyle.danger, disabled=not has_votes,
+        ))
+
+    async def on_clear(self, interaction):
+        member = self.member
+        actor = display_name(interaction.user)
+
+        async def action(_interaction):
+            return await do_clear_member(self.bot, member.id, display_name(member), actor)
+
+        await safe_send(
+            interaction,
+            f"⚠️ 確定要清除 {discord.utils.escape_markdown(display_name(member))} 的所有預測嗎？此動作無法復原。",
+            view=ConfirmView(action, "確定清除"),
+        )
+
+
+@app_commands.command(name="控制台", description="開啟管理員控制台：狀態、截止、補發、匯出、排行榜（管理員）")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def cmd_panel(interaction: discord.Interaction):
+    if not is_admin(interaction):
+        await safe_send(interaction, "⛔ 只有具管理權限的成員可以使用這個指令。")
+        return
+    bot = interaction.client
+    try:
+        embed = build_panel_embed(bot)
+        view = AdminPanel(bot)
+    except sqlite3.Error:
+        log.exception("開啟控制台失敗")
+        await safe_send(interaction, "⚠️ 暫時無法讀取資料，請稍後再試。")
+        return
+    view.origin = interaction
+    await safe_send(interaction, embed=embed, view=view)
+
+
+@app_commands.command(name="查詢成員", description="查看某位成員的預測紀錄，必要時可清除（管理員）")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.rename(member="成員")
+@app_commands.describe(member="要查詢的成員")
+async def cmd_member(interaction: discord.Interaction, member: discord.Member):
+    if not is_admin(interaction):
+        await safe_send(interaction, "⛔ 只有具管理權限的成員可以使用這個指令。")
+        return
+    try:
+        rows = interaction.client.storage.votes_by_user(member.id)
+    except sqlite3.Error:
+        log.exception("查詢成員失敗（%s）", member.id)
+        await safe_send(interaction, "⚠️ 暫時無法讀取資料，請稍後再試。")
+        return
+    await safe_send(
+        interaction,
+        embed=build_member_report(member, rows),
+        view=MemberView(interaction.client, member, bool(rows)),
+    )
+
+
+COMMANDS = [cmd_panel, cmd_member, cmd_close, cmd_open, cmd_repost, cmd_export]
+
+
+# ---------------------------------------------------------------------------
 # 機器人本體
 # ---------------------------------------------------------------------------
 class ChannelError(Exception):
@@ -582,6 +978,7 @@ class ElectionBot(discord.Client):
         self._synced = False
         self._results_closed_done = False
         self._post_lock = asyncio.Lock()
+        self.started_at = datetime.now()
 
     async def setup_hook(self):
         for key, _, _ in RACES:
@@ -683,6 +1080,26 @@ class ElectionBot(discord.Client):
         except Exception:  # noqa: BLE001
             log.exception("發送成績按鈕訊息時未預期錯誤")
         return False
+
+    async def post_score_message(self, channel):
+        """控制台用：成績按鈕訊息還在就更新人數，被刪除了就重發。回傳結果文字。"""
+        stored = self.storage.get_message(SCORE_KEY)
+        if stored:
+            ch_id, mid = stored
+            try:
+                ch = self.get_channel(ch_id) or await self.fetch_channel(ch_id)
+                await ch.get_partial_message(mid).edit(
+                    embed=build_score_announcement(self.storage.all_votes()), view=ScoreView()
+                )
+                return "✅ 成績按鈕訊息仍在，已更新參與人數。"
+            except discord.NotFound:
+                log.warning("成績按鈕訊息 %s 已被刪除，重新發送", mid)
+                self.storage.delete_message(SCORE_KEY)
+            except discord.HTTPException as e:
+                return f"⚠️ 更新成績按鈕訊息失敗：{e}"
+        if await self.ensure_score_message(channel):
+            return "📣 已發送成績按鈕訊息。"
+        return "⚠️ 發送成績按鈕訊息失敗，詳見 logs/bot.log。"
 
     async def _sync_commands(self, guild):
         if guild is None:

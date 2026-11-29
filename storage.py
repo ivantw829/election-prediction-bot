@@ -146,3 +146,56 @@ class Storage:
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                 ("1" if closed else "0",),
             )
+
+    # ---------- 管理員控制台 ----------
+    def counts_by_race(self):
+        """回傳 {race: 人數}。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT race, COUNT(*) AS n FROM votes GROUP BY race"
+            ).fetchall()
+            return {r["race"]: int(r["n"]) for r in rows}
+
+    def vote_totals(self):
+        """回傳 (參與人數, 預測總筆數)。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(DISTINCT user_id) AS p, COUNT(*) AS n FROM votes"
+            ).fetchone()
+            return int(row["p"]), int(row["n"])
+
+    def votes_by_user(self, user_id):
+        """回傳 [(race, candidate, updated_at), ...]。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT race, candidate, updated_at FROM votes WHERE user_id=? ORDER BY race",
+                (user_id,),
+            ).fetchall()
+            return [tuple(r) for r in rows]
+
+    def delete_user_votes(self, user_id):
+        """刪除某位成員的所有預測，回傳受影響的 race 清單。"""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                races = [
+                    r["race"]
+                    for r in self._conn.execute(
+                        "SELECT race FROM votes WHERE user_id=?", (user_id,)
+                    ).fetchall()
+                ]
+                self._conn.execute("DELETE FROM votes WHERE user_id=?", (user_id,))
+                self._conn.execute("COMMIT")
+                return races
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def clear_votes(self):
+        """清除所有預測，回傳刪除筆數。"""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM votes")
+            return cur.rowcount
