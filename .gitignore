@@ -1,0 +1,19 @@
+# 機密設定
+.env
+
+# 執行期資料（投票紀錄、訊息 ID、鎖定檔）與日誌
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# macOS
+.DS_Store
