@@ -2,7 +2,7 @@
 
 [![test](https://github.com/ivantw829/election-prediction-bot/actions/workflows/test.yml/badge.svg)](https://github.com/ivantw829/election-prediction-bot/actions/workflows/test.yml)
 
-這是一個 Discord 機器人，讓伺服器成員在開票前用按鈕預測各縣市長的當選人，開票後由每個人自己按按鈕查看猜對幾個縣市與排名。內建資料是 2026 年九合一選舉 22 個縣市的候選人與當選結果，改成其他選舉只需要編輯兩個 Python 檔案。
+縣市長選舉結果預測機器人是 Discord 機器人，讓伺服器成員在開票前用按鈕預測各縣市長的當選人，開票後由每個人自己按按鈕查看猜對幾個縣市與排名。內建資料是 2026 年九合一選舉 22 個縣市的候選人與當選結果，改成其他選舉只需要編輯兩個 Python 檔案。
 
 ## 功能
 
